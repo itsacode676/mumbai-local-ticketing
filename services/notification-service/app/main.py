@@ -6,21 +6,24 @@ Docs: http://localhost:8004/docs
 import asyncio
 import os
 import random
-import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from fastapi.exceptions import RequestValidationError
-from . import config, db
-from .api import router as notifications_router
-from .errors import (AppError, app_error_handler, validation_error_handler,
-                     unhandled_error_handler)
-from .logging_setup import correlation_id_var, setup_logging
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
+
+from .logging_setup import install_correlation_middleware, setup_logging
 
 SERVICE_NAME = "notification-service"
-log = setup_logging(SERVICE_NAME)
+log = setup_logging(SERVICE_NAME)          # also initialises OpenTelemetry
+
+from . import config, db, telemetry  # noqa: E402
+from .api import NOTIFICATIONS, router as notifications_router  # noqa: E402
+from .errors import (AppError, app_error_handler, validation_error_handler,  # noqa: E402
+                     unhandled_error_handler)
 
 
 @asynccontextmanager
@@ -36,15 +39,6 @@ app.add_exception_handler(RequestValidationError, validation_error_handler)
 app.add_exception_handler(Exception, unhandled_error_handler)
 
 
-@app.middleware("http")
-async def correlation_middleware(request: Request, call_next):
-    cid = request.headers.get("X-Correlation-Id") or str(uuid.uuid4())
-    correlation_id_var.set(cid)
-    log.info("request %s %s", request.method, request.url.path)
-    response = await call_next(request)
-    response.headers["X-Correlation-Id"] = cid
-    log.info("response %s", response.status_code)
-    return response
 
 
 # --- Pre-planted degradation hook (hackathon fault injection) ---------------
@@ -65,9 +59,16 @@ class Degradation(BaseModel):
 @app.middleware("http")
 async def degradation_middleware(request: Request, call_next):
     if request.url.path.startswith("/api/v1/notifications") and request.method == "POST":
+        span = trace.get_current_span()
         if degradation["delay_seconds"] > 0:
+            span.add_event("provider.slow", {"delay_s": degradation["delay_seconds"]})
             await asyncio.sleep(degradation["delay_seconds"])
         if random.random() < degradation["failure_rate"]:
+            span.set_attribute("app.error_code", "NOTIFICATION_UNAVAILABLE")
+            span.set_status(Status(StatusCode.ERROR, "notification provider unavailable"))
+            NOTIFICATIONS.add(1, {"type": "unknown", "result": "dropped"})
+            log.warning("notification dropped: provider unavailable",
+                        extra={"error_code": "NOTIFICATION_UNAVAILABLE"})
             return JSONResponse(
                 status_code=503,
                 content={"code": "NOTIFICATION_UNAVAILABLE",
@@ -84,6 +85,7 @@ def set_degradation(body: Degradation):
     """
     degradation["delay_seconds"] = max(0.0, body.delay_seconds)
     degradation["failure_rate"] = min(1.0, max(0.0, body.failure_rate))
+    log.warning("ADMIN fault injection: notification degradation set", extra=dict(degradation))
     return degradation
 
 
@@ -93,3 +95,7 @@ def health():
 
 
 app.include_router(notifications_router)
+# correlation middleware AFTER the degradation middleware => it wraps it (sees the 503s too)
+install_correlation_middleware(app, log)
+telemetry.instrument_engine(db.engine)     # MySQL spans
+telemetry.instrument_app(app)              # outermost middleware: server span per request

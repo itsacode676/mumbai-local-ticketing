@@ -14,10 +14,23 @@ import logging
 import uuid
 from datetime import timedelta
 
-from . import clients, clock, config, db, rules
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
+
+from . import clients, clock, config, db, rules, telemetry
+from . import business_metrics as bm
 from .errors import AppError, error_body
 
 log = logging.getLogger("booking-service")
+tracer = telemetry.tracer("booking-service")
+
+
+def _tag(**attrs) -> None:
+    """Business context on the active span (bookingId etc. are fine on spans, never on metrics)."""
+    span = trace.get_current_span()
+    for k, v in attrs.items():
+        if v is not None:
+            span.set_attribute(k, v)
 
 
 def _view(b: dict) -> dict:
@@ -48,6 +61,8 @@ def _load(booking_id: str) -> dict:
     now = clock.now()
     if b["status"] == rules.HELD and rules.is_hold_expired(b["hold_expires_at"], now):
         if db.mark_expired(booking_id, now, _stale_before(now)):
+            bm.BOOKING_TRANSITIONS.add(1, {"route_corridor": telemetry.corridor_of(b["event_id"]),
+                                           "status": rules.EXPIRED})
             log.info("booking expired (found on read)", extra={"bookingId": booking_id})
         b = db.get_booking(booking_id)
     return b
@@ -58,6 +73,12 @@ def create_booking(event_id: int, seats: list[str], customer_email: str) -> dict
     seats = rules.check_requested_seats(seats, config.MAX_SEATS_PER_BOOKING)
     amount = rules.booking_amount(len(seats), config.SEAT_PRICE)
     booking_id = str(uuid.uuid4())   # created here so Seat can store it with the hold
+    corridor = telemetry.corridor_of(event_id)
+    _tag(**{"booking.id": booking_id, "booking.event_id": event_id,
+            "booking.route_corridor": corridor, "booking.seat_count": len(seats),
+            "booking.seats": seats, "booking.amount_inr": amount,
+            "customer.ref": telemetry.customer_ref(customer_email),
+            "customer.email_masked": telemetry.mask_email(customer_email)})
 
     # Read the clock BEFORE Seat starts its hold: our expiry is then never later than
     # Seat's, so Booking never accepts a payment for a hold that Seat already dropped.
@@ -70,7 +91,11 @@ def create_booking(event_id: int, seats: list[str], customer_email: str) -> dict
         if exc.status_code >= 500:
             # We do not know if Seat held the seats before failing; free them to be safe.
             clients.release_seats(booking_id, event_id, seats)
-        log.info("booking rejected: %s", exc.code, extra={"eventId": event_id, "seats": seats})
+        bm.BOOKING_REJECTIONS.add(1, {"route_corridor": corridor, "stage": "create",
+                                      "error_code": exc.code})
+        log.info("booking rejected: %s", exc.code,
+                 extra={"bookingId": booking_id, "eventId": event_id, "seats": seats,
+                        "route_corridor": corridor, "error_code": exc.code})
         raise
 
     try:
@@ -82,8 +107,10 @@ def create_booking(event_id: int, seats: list[str], customer_email: str) -> dict
         clients.release_seats(booking_id, event_id, seats)
         raise
 
+    bm.BOOKING_TRANSITIONS.add(1, {"route_corridor": corridor, "status": rules.HELD})
     log.info("booking created", extra={"bookingId": booking_id, "seats": seats,
-                                       "status": rules.HELD})
+                                       "status": rules.HELD, "route_corridor": corridor,
+                                       "amount_inr": amount})
     return _view(db.get_booking(booking_id))
 
 
@@ -94,10 +121,21 @@ def get_booking(booking_id: str) -> dict:
 # ------------------------------------------------------------------- pay
 def pay_with_idempotency(booking_id: str, idem_key: str, path: str) -> tuple[int, dict, bool]:
     """BR4 (Booking side). Returns (status_code, body, replayed)."""
+    _tag(**{"booking.id": booking_id,
+            # the key itself is a client secret-ish token: only a short hash goes on the span
+            "idempotency.key_hash": telemetry.customer_ref(idem_key)[5:]})
     req_hash = rules.request_fingerprint("POST", path, None)
     existing = db.idem_begin(idem_key, booking_id, req_hash, clock.now())
     if existing is not None:
-        rules.check_idempotent_repeat(existing["request_hash"], existing["status"], req_hash)
+        try:
+            rules.check_idempotent_repeat(existing["request_hash"], existing["status"], req_hash)
+        except AppError as exc:
+            result = "reused_422" if exc.status_code == 422 else "in_progress_409"
+            bm.IDEMPOTENCY.add(1, {"result": result})
+            _tag(**{"idempotency.result": result})
+            raise
+        bm.IDEMPOTENCY.add(1, {"result": "replay"})
+        _tag(**{"idempotency.result": "replay", "idempotency.replayed": True})
         log.info("idempotent replay: returning saved response",
                  extra={"bookingId": booking_id, "idempotencyKey": idem_key,
                         "savedStatus": existing["response_code"]})
@@ -120,7 +158,44 @@ def pay_with_idempotency(booking_id: str, idem_key: str, path: str) -> tuple[int
 
 
 def pay(booking_id: str, idem_key: str) -> dict:
+    # set_status_on_exception=False: a 409 business refusal is not a span error; we decide below
+    with tracer.start_as_current_span("booking.pay", set_status_on_exception=False) as span,             telemetry.Timer() as t:
+        span.set_attribute("booking.id", booking_id)
+        corridor, outcome, code = "other", "failed", "UNKNOWN"
+        try:
+            b = db.get_booking(booking_id)
+            corridor = telemetry.corridor_of(b["event_id"]) if b else "other"
+            body = _pay(booking_id, idem_key, span)
+            outcome, code = "success", "NONE"
+            return body
+        except AppError as exc:
+            code = exc.code
+            if exc.code == "PAYMENT_IN_PROGRESS":
+                bm.IDEMPOTENCY.add(1, {"result": "payment_in_progress_409"})
+            bm.BOOKING_REJECTIONS.add(1, {"route_corridor": corridor, "stage": "pay",
+                                          "error_code": exc.code})
+            span.set_attribute("app.error_code", exc.code)
+            if exc.status_code >= 500 or exc.code == "HOLD_EXPIRED":
+                span.set_status(Status(StatusCode.ERROR, exc.code))
+            raise
+        except Exception as exc:
+            code = "INTERNAL_ERROR"
+            span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
+            raise
+        finally:
+            t.__exit__()
+            bm.PAYMENTS.add(1, {"route_corridor": corridor, "outcome": outcome, "error_code": code})
+            bm.PAY_DURATION.record(t.seconds, {"route_corridor": corridor, "outcome": outcome})
+
+
+def _pay(booking_id: str, idem_key: str, span) -> dict:
     b = _load(booking_id)
+    corridor = telemetry.corridor_of(b["event_id"])
+    span.set_attributes({"booking.route_corridor": corridor, "booking.amount_inr": b["amount"],
+                         "booking.status_before": b["status"],
+                         "booking.seats": b["seats"],
+                         "booking.hold_seconds_left": round(
+                             (b["hold_expires_at"] - clock.now()).total_seconds(), 1)})
     now = clock.now()
     # BR3: only a HELD, unexpired booking can be paid.
     rules.check_payable(b["status"], b["hold_expires_at"], now)
@@ -142,7 +217,9 @@ def pay(booking_id: str, idem_key: str) -> dict:
                     extra={"bookingId": booking_id})
         raise
     payment_id = str(payment.get("paymentId") or payment.get("id") or "") or None
-    log.info("payment approved", extra={"bookingId": booking_id, "paymentId": payment_id})
+    span.add_event("payment.approved", {"payment.id": payment_id or "-"})
+    log.info("payment approved", extra={"bookingId": booking_id, "paymentId": payment_id,
+                                        "amount_inr": b["amount"], "route_corridor": corridor})
 
     # Step 2: confirm the seats (only after the money is taken).
     try:
@@ -152,8 +229,8 @@ def pay(booking_id: str, idem_key: str) -> dict:
         # already released the hold. A real system would refund automatically.
         db.release_pay_lock(booking_id, idem_key, clock.now())
         db.mark_expired(booking_id, clock.now(), _stale_before(clock.now()))
-        log.error("REFUND_REQUIRED: paid but seats could not be confirmed (%s)", rej.code,
-                  extra={"bookingId": booking_id, "paymentId": payment_id})
+        db.mark_refund_required(booking_id, payment_id, clock.now())
+        _record_refund_required(span, booking_id, payment_id, b, corridor, rej)
         raise AppError(409, "HOLD_EXPIRED",
                        f"Seats were released before confirmation; payment {payment_id} "
                        "must be refunded")
@@ -170,13 +247,43 @@ def pay(booking_id: str, idem_key: str) -> dict:
         log.error("could not mark booking CONFIRMED after payment",
                   extra={"bookingId": booking_id, "paymentId": payment_id})
         raise AppError(409, "INVALID_STATE_CHANGE", "Booking changed while it was being paid")
-    log.info("booking confirmed", extra={"bookingId": booking_id, "status": rules.CONFIRMED})
+    bm.BOOKING_TRANSITIONS.add(1, {"route_corridor": corridor, "status": rules.CONFIRMED})
+    bm.REVENUE_INR.add(b["amount"], {"route_corridor": corridor})
+    span.set_attribute("booking.status_after", rules.CONFIRMED)
+    log.info("booking confirmed", extra={"bookingId": booking_id, "status": rules.CONFIRMED,
+                                         "paymentId": payment_id, "route_corridor": corridor,
+                                         "amount_inr": b["amount"]})
 
     # Step 4: notification is best effort and cannot undo the booking.
-    clients.notify(booking_id, "BOOKING_CONFIRMED",
-                   f"Booking {booking_id} confirmed for seats {', '.join(b['seats'])}",
-                   b["customer_email"])
+    _notify(booking_id, "BOOKING_CONFIRMED",
+            f"Booking {booking_id} confirmed for seats {', '.join(b['seats'])}",
+            b["customer_email"])
     return _view(db.get_booking(booking_id))
+
+
+def _record_refund_required(span, booking_id, payment_id, b, corridor, rej) -> None:
+    """Paid-without-ticket: the single most important business failure. Make it loud on
+    every signal: span (status + attribute the Collector keeps 100%), metric (INR) and log."""
+    with tracer.start_as_current_span("booking.refund_required") as rspan:
+        attrs = {"ticketing.refund_required": True, "booking.id": booking_id,
+                 "payment.id": payment_id or "-", "booking.amount_inr": b["amount"],
+                 "booking.route_corridor": corridor, "seat.reject_code": rej.code}
+        rspan.set_attributes(attrs)
+        rspan.set_status(Status(StatusCode.ERROR, "REFUND_REQUIRED"))
+        span.set_attributes(attrs)
+        bm.REFUND_REQUIRED.add(1, {"route_corridor": corridor})
+        bm.REFUND_REQUIRED_INR.add(b["amount"], {"route_corridor": corridor})
+        log.error("REFUND_REQUIRED: paid but seats could not be confirmed (%s)", rej.code,
+                  extra={"bookingId": booking_id, "paymentId": payment_id,
+                         "amount_inr": b["amount"], "route_corridor": corridor,
+                         "error_code": "REFUND_REQUIRED", "seats": b["seats"]})
+
+
+def _notify(booking_id: str, kind: str, message: str, recipient: str) -> None:
+    ok = clients.notify(booking_id, kind, message, recipient)
+    bm.NOTIFICATIONS.add(1, {"type": kind, "result": "delivered" if ok else "failed"})
+    if not ok:
+        trace.get_current_span().add_event("notification.dropped", {"notification.type": kind})
 
 
 # ---------------------------------------------------------------- cancel
@@ -190,13 +297,16 @@ def cancel(booking_id: str) -> dict:
         rules.ensure_transition(b["status"], rules.CANCELLED)   # it changed meanwhile
         raise AppError(409, "PAYMENT_IN_PROGRESS",
                        "Booking is being paid right now and cannot be cancelled")
+    _tag(**{"booking.id": booking_id})
+    bm.BOOKING_TRANSITIONS.add(1, {"route_corridor": telemetry.corridor_of(b["event_id"]),
+                                   "status": rules.CANCELLED})
     log.info("booking cancelled", extra={"bookingId": booking_id, "status": rules.CANCELLED})
 
     # Booking is CANCELLED first, seats freed second: if the release call fails,
     # Seat's expiry job frees them within HOLD_SECONDS, and nobody can pay meanwhile.
     clients.release_seats(booking_id, b["event_id"], b["seats"])
-    clients.notify(booking_id, "BOOKING_CANCELLED", f"Booking {booking_id} cancelled",
-                   b["customer_email"])
+    _notify(booking_id, "BOOKING_CANCELLED", f"Booking {booking_id} cancelled",
+            b["customer_email"])
     return _view(db.get_booking(booking_id))
 
 
@@ -205,5 +315,7 @@ def expire_due() -> dict:
     """Mark every HELD booking whose hold time has passed as EXPIRED. Safe to run twice."""
     now = clock.now()
     count = db.expire_due_bookings(now, _stale_before(now))
+    if count:
+        bm.BOOKING_TRANSITIONS.add(count, {"route_corridor": "other", "status": rules.EXPIRED})
     log.info("expiry run", extra={"expiredCount": count})
     return {"expiredCount": count}

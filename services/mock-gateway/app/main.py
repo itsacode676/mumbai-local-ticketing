@@ -7,9 +7,17 @@ import random
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 from pydantic import BaseModel
 
+from .logging_setup import install_correlation_middleware, setup_logging
+
+log = setup_logging("mock-gateway")        # also initialises OpenTelemetry
+from . import telemetry  # noqa: E402
+
 app = FastAPI(title="Mock Payment Gateway", version="1.1.0")
+install_correlation_middleware(app, log)
 
 state = {"mode": "ok"}
 
@@ -35,6 +43,10 @@ class Mode(BaseModel):
 
 
 def gateway_error(code: str, message: str):
+    span = trace.get_current_span()
+    span.set_attribute("app.error_code", code)
+    span.set_status(Status(StatusCode.ERROR, code))
+    log.error("charge failed: %s", code, extra={"error_code": code})
     return JSONResponse(
         status_code=503,
         content={
@@ -57,6 +69,8 @@ def health():
 @app.post("/charge")
 async def charge(body: Charge):
     mode = state["mode"]
+    trace.get_current_span().set_attributes({"booking.id": body.bookingId,
+                                             "payment.amount_inr": body.amount})
 
     # Existing failure modes
     if mode == "down":
@@ -95,6 +109,7 @@ async def charge(body: Charge):
                 "Unexpected payment gateway response"
             )
 
+    log.info("charge approved", extra={"bookingId": body.bookingId, "amount_inr": body.amount})
     return {
         "status": "APPROVED",
         "bookingId": body.bookingId,
@@ -123,5 +138,11 @@ def set_mode(body: Mode):
             }
         )
 
-    state["mode"] = body.mode
+    previous, state["mode"] = state["mode"], body.mode
+    # Audit trail of an operator action (like a deploy/config-change annotation in real life)
+    log.warning("ADMIN gateway mode changed %s -> %s", previous, body.mode,
+                extra={"admin_action": "set_mode", "mode_from": previous, "mode_to": body.mode})
     return {"mode": state["mode"]}
+
+
+telemetry.instrument_app(app)

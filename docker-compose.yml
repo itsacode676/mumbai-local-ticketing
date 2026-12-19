@@ -31,8 +31,14 @@ services:
     mem_limit: 192m
     environment:
       PORT: 8005
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_METRIC_EXPORT_INTERVAL: "10000"
+      DEPLOY_ENV: hackathon-local
     ports:
       - "8005:8005"
+    depends_on:
+      otel-collector:
+        condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8005/health', timeout=2)"]
       interval: 10s
@@ -50,12 +56,17 @@ services:
     mem_limit: 192m
     environment:
       PORT: 8002
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_METRIC_EXPORT_INTERVAL: "10000"
+      DEPLOY_ENV: hackathon-local
       DB_URL: mysql+pymysql://seat_user:seat_pass@mysql:3306/seat_db
       HOLD_SECONDS: ${HOLD_SECONDS:-30}
       EXPIRY_INTERVAL_SECONDS: ${EXPIRY_INTERVAL_SECONDS:-5}
     ports:
       - "8002:8002"
     depends_on:
+      otel-collector:
+        condition: service_started
       mysql:
         condition: service_healthy
     healthcheck:
@@ -75,12 +86,17 @@ services:
     mem_limit: 192m
     environment:
       PORT: 8003
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_METRIC_EXPORT_INTERVAL: "10000"
+      DEPLOY_ENV: hackathon-local
       DB_URL: mysql+pymysql://payment_user:payment_pass@mysql:3306/payment_db
       GATEWAY_URL: http://mock-gateway:8005
       GATEWAY_TIMEOUT_SECONDS: ${GATEWAY_TIMEOUT_SECONDS:-5}
     ports:
       - "8003:8003"
     depends_on:
+      otel-collector:
+        condition: service_started
       mysql:
         condition: service_healthy
       mock-gateway:
@@ -102,12 +118,17 @@ services:
     mem_limit: 192m
     environment:
       PORT: 8004
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_METRIC_EXPORT_INTERVAL: "10000"
+      DEPLOY_ENV: hackathon-local
       DB_URL: mysql+pymysql://notification_user:notification_pass@mysql:3306/notification_db
       NOTIFICATION_DELAY_SECONDS: ${NOTIFICATION_DELAY_SECONDS:-0.5}
       NOTIFICATION_FAILURE_RATE: ${NOTIFICATION_FAILURE_RATE:-0.10}
     ports:
       - "8004:8004"
     depends_on:
+      otel-collector:
+        condition: service_started
       mysql:
         condition: service_healthy
     healthcheck:
@@ -127,6 +148,9 @@ services:
     mem_limit: 192m
     environment:
       PORT: 8001
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_METRIC_EXPORT_INTERVAL: "10000"
+      DEPLOY_ENV: hackathon-local
       DB_URL: mysql+pymysql://booking_user:booking_pass@mysql:3306/booking_db
       SEAT_SERVICE_URL: http://seat-service:8002
       PAYMENT_SERVICE_URL: http://payment-service:8003
@@ -140,6 +164,8 @@ services:
     ports:
       - "8001:8001"
     depends_on:
+      otel-collector:
+        condition: service_started
       mysql:
         condition: service_healthy
       seat-service:
@@ -193,10 +219,12 @@ services:
     ports:
       - "4317:4317"
       - "4318:4318"
+      - "8888:8888"   # collector self-metrics (savings proof)
+      - "8889:8889"   # app metrics in Prometheus/OpenMetrics format
     depends_on:
       - tempo
       - loki
-    mem_limit: 192m
+    mem_limit: 256m
     restart: unless-stopped
 
   # Prometheus
@@ -250,8 +278,11 @@ services:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
       GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_FEATURE_TOGGLES_ENABLE: "traceqlEditor,correlations"
+      GF_UNIFIED_ALERTING_ENABLED: "true"
     volumes:
-      - ./observability/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
       - "3000:3000"
     depends_on:
@@ -259,6 +290,18 @@ services:
       - tempo
       - loki
     mem_limit: 256m
+    restart: unless-stopped
+
+  # Grafana alert webhook receiver (shows delivered notifications: docker compose logs -f alert-sink)
+  alert-sink:
+    image: python:3.11-slim
+    container_name: alert-sink
+    command: ["python", "-u", "/sink.py"]
+    volumes:
+      - ./observability/alert-sink/sink.py:/sink.py:ro
+    ports:
+      - "9095:8080"
+    mem_limit: 48m
     restart: unless-stopped
 
 volumes:

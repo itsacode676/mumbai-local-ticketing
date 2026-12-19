@@ -35,6 +35,7 @@ seats = Table(
     Column("status", String(10)),
     Column("booking_id", String(64)),
     Column("hold_expires_at", DateTime),
+    Column("hold_traceparent", String(64)),
 )
 
 
@@ -61,11 +62,23 @@ def init_db() -> None:
         _run_sql_file(conn, "seed.sql")
         if conn.dialect.name != "sqlite":
             _run_sql_file(conn, "seed_corridors.sql")
+    _ensure_trace_column()
+
+
+def _ensure_trace_column() -> None:
+    """Upgrade a seat_db created before the hold_traceparent column existed."""
+    from sqlalchemy import inspect
+    with engine.connect() as conn:
+        cols = {c["name"] for c in inspect(conn).get_columns("seats")}
+        if "hold_traceparent" not in cols:
+            conn.execute(text("ALTER TABLE seats ADD COLUMN hold_traceparent VARCHAR(64) NULL"))
+            conn.commit()
 
 
 def _seat_dict(row) -> dict:
     return {"seatNo": row.seat_no, "status": row.status,
-            "bookingId": row.booking_id, "holdExpiresAt": row.hold_expires_at}
+            "bookingId": row.booking_id, "holdExpiresAt": row.hold_expires_at,
+            "holdTraceparent": getattr(row, "hold_traceparent", None)}
 
 
 def event_exists(event_id: int) -> bool:
@@ -101,11 +114,13 @@ def _these_seats(event_id: int, seat_nos: list[str]):
     return (seats.c.event_id == event_id) & seats.c.seat_no.in_(seat_nos)
 
 
-def hold_seats(event_id: int, seat_nos: list[str], booking_id: str, until: datetime) -> bool:
+def hold_seats(event_id: int, seat_nos: list[str], booking_id: str, until: datetime,
+               traceparent: str | None = None) -> bool:
     """AVAILABLE -> HELD for every seat, or for none. True = this booking got all of them."""
     stmt = (update(seats)
             .where(_these_seats(event_id, seat_nos), seats.c.status == AVAILABLE)
-            .values(status=HELD, booking_id=booking_id, hold_expires_at=until))
+            .values(status=HELD, booking_id=booking_id, hold_expires_at=until,
+                    hold_traceparent=traceparent))
     return _all_or_nothing(stmt, len(seat_nos))
 
 
@@ -127,15 +142,33 @@ def release_seats(event_id: int, seat_nos: list[str], booking_id: str) -> int:
     """HELD by this booking -> AVAILABLE. SOLD seats never match. Returns how many were freed."""
     stmt = (update(seats)
             .where(_these_seats(event_id, seat_nos), seats.c.booking_id == booking_id, seats.c.status == HELD)
-            .values(status=AVAILABLE, booking_id=None, hold_expires_at=None))
+            .values(status=AVAILABLE, booking_id=None, hold_expires_at=None, hold_traceparent=None))
     with engine.begin() as conn:
         return conn.execute(stmt).rowcount
+
+
+def find_expired_holds(now: datetime) -> list[dict]:
+    """The holds the next sweep will release: who held them and the trace that did it."""
+    with engine.connect() as conn:
+        rows = conn.execute(select(seats.c.event_id, seats.c.seat_no, seats.c.booking_id,
+                                   seats.c.hold_traceparent)
+                            .where(seats.c.status == HELD, seats.c.hold_expires_at < now))
+        return [dict(r._mapping) for r in rows]
+
+
+def count_by_event_status() -> list[tuple[int, str, int]]:
+    """(event_id, status, seats) for the ticketing.seats.current gauge."""
+    from sqlalchemy import func
+    with engine.connect() as conn:
+        return [tuple(r) for r in conn.execute(
+            select(seats.c.event_id, seats.c.status, func.count())
+            .group_by(seats.c.event_id, seats.c.status)).all()]
 
 
 def expire_holds(now: datetime) -> int:
     """Every HELD seat whose hold has passed -> AVAILABLE. SOLD rows never match. Returns count."""
     stmt = (update(seats)
             .where(seats.c.status == HELD, seats.c.hold_expires_at < now)
-            .values(status=AVAILABLE, booking_id=None, hold_expires_at=None))
+            .values(status=AVAILABLE, booking_id=None, hold_expires_at=None, hold_traceparent=None))
     with engine.begin() as conn:
         return conn.execute(stmt).rowcount
