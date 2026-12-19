@@ -108,7 +108,7 @@
       "id": 2,
       "type": "stat",
       "title": "Booking completion (15m)",
-      "description": "CONFIRMED / HELD over 15 min. Holds that never get paid (abandoned) also lower it.",
+      "description": "CONFIRMED / HELD over 15 min. Holds that never get paid (abandoned) also lower it. Shows 'No traffic' when nobody booked in the window (not a fake 0 %).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -125,12 +125,12 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(increase(ticketing_booking_transitions_total{status=\"CONFIRMED\",route_corridor=~\"$corridor\"}[15m])) / clamp_min(sum(increase(ticketing_booking_transitions_total{status=\"HELD\",route_corridor=~\"$corridor\"}[15m])), 1)",
+          "expr": "sum(increase(ticketing_booking_transitions_total{status=\"CONFIRMED\",route_corridor=~\"$corridor\"}[15m])) / (sum(increase(ticketing_booking_transitions_total{status=\"HELD\",route_corridor=~\"$corridor\"}[15m])) > 0)",
           "legendFormat": "",
           "refId": "A",
           "exemplar": false,
-          "range": true,
-          "instant": false
+          "range": false,
+          "instant": true
         }
       ],
       "options": {
@@ -142,7 +142,7 @@
           "values": false
         },
         "colorMode": "background",
-        "graphMode": "area",
+        "graphMode": "none",
         "textMode": "value",
         "justifyMode": "center"
       },
@@ -156,8 +156,12 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "red",
+                "color": "#5a5f6b",
                 "value": null
+              },
+              {
+                "color": "red",
+                "value": 0
               },
               {
                 "color": "orange",
@@ -169,7 +173,20 @@
               }
             ]
           },
-          "decimals": 1
+          "decimals": 1,
+          "noValue": "No traffic",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "nan",
+                "result": {
+                  "text": "No traffic",
+                  "color": "text"
+                }
+              }
+            }
+          ]
         },
         "overrides": []
       }
@@ -177,8 +194,8 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Payment success (5m)",
-      "description": "",
+      "title": "Payment success (5m, excl. duplicate taps)",
+      "description": "Successful payments / real payment attempts, last 5 min. Duplicate taps refused by the idempotency guard (409 PAYMENT_IN_PROGRESS / BOOKING_NOT_PAYABLE) are protection working, not failures: they are on the idempotency panel. 'No traffic' = no payments.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -195,12 +212,12 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(ticketing_payments_total{outcome=\"success\",route_corridor=~\"$corridor\"}[5m])) / clamp_min(sum(rate(ticketing_payments_total{route_corridor=~\"$corridor\"}[5m])), 0.0001)",
+          "expr": "sum(rate(ticketing_payments_total{outcome=\"success\",route_corridor=~\"$corridor\"}[5m])) / (sum(rate(ticketing_payments_total{error_code!~\"PAYMENT_IN_PROGRESS|BOOKING_NOT_PAYABLE\",route_corridor=~\"$corridor\"}[5m])) > 0)",
           "legendFormat": "",
           "refId": "A",
           "exemplar": false,
-          "range": true,
-          "instant": false
+          "range": false,
+          "instant": true
         }
       ],
       "options": {
@@ -212,7 +229,7 @@
           "values": false
         },
         "colorMode": "background",
-        "graphMode": "area",
+        "graphMode": "none",
         "textMode": "value",
         "justifyMode": "center"
       },
@@ -226,8 +243,12 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "red",
+                "color": "#5a5f6b",
                 "value": null
+              },
+              {
+                "color": "red",
+                "value": 0
               },
               {
                 "color": "orange",
@@ -239,7 +260,20 @@
               }
             ]
           },
-          "decimals": 1
+          "decimals": 1,
+          "noValue": "No traffic",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "nan",
+                "result": {
+                  "text": "No traffic",
+                  "color": "text"
+                }
+              }
+            }
+          ]
         },
         "overrides": []
       }
@@ -1125,7 +1159,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(1 - (sum(rate(ticketing_gateway_requests_total{outcome=\"approved\"}[5m])) / clamp_min(sum(rate(ticketing_gateway_requests_total[5m])), 0.0001))) / 0.01",
+          "expr": "(1 - (sum(rate(ticketing_gateway_requests_total{outcome=\"approved\"}[5m])) / (sum(rate(ticketing_gateway_requests_total[5m]))) > 0)) / 0.01",
           "legendFormat": "burn 5m",
           "refId": "A",
           "exemplar": false,
@@ -1137,7 +1171,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(1 - (sum(rate(ticketing_gateway_requests_total{outcome=\"approved\"}[30m])) / clamp_min(sum(rate(ticketing_gateway_requests_total[30m])), 0.0001))) / 0.01",
+          "expr": "(1 - (sum(rate(ticketing_gateway_requests_total{outcome=\"approved\"}[30m])) / (sum(rate(ticketing_gateway_requests_total[30m]))) > 0)) / 0.01",
           "legendFormat": "burn 30m",
           "refId": "B",
           "exemplar": false,
@@ -1514,7 +1548,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (service_name) (rate(http_server_request_duration_seconds_count{http_response_status_code=~\"5..\"}[2m])) / clamp_min(sum by (service_name) (rate(http_server_request_duration_seconds_count{http_route!=\"/health\"}[2m])), 0.0001)",
+          "expr": "sum by (service_name) (rate(http_server_request_duration_seconds_count{http_response_status_code=~\"5..\"}[2m])) / (sum by (service_name) (rate(http_server_request_duration_seconds_count{http_route!=\"/health\"}[2m])) > 0)",
           "legendFormat": "{{service_name}}",
           "refId": "A",
           "exemplar": false,

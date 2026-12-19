@@ -54,8 +54,11 @@ def tgt(expr, legend="", ref="A", exemplar=False, instant=False, fmt=None):
     return t
 
 
+DUP_TAP = "PAYMENT_IN_PROGRESS|BOOKING_NOT_PAYABLE"   # 409s from duplicate taps
+
+
 def stat(title, expr, unit="short", x=0, y=0, w=4, h=4, thresholds=None, decimals=None,
-         desc="", color_mode="background", links=None):
+         desc="", color_mode="background", links=None, no_traffic=None):
     p = {"id": nid(), "type": "stat", "title": title, "description": desc, "datasource": PROM,
          "gridPos": {"x": x, "y": y, "w": w, "h": h},
          "targets": [tgt(expr, instant=False)],
@@ -68,6 +71,20 @@ def stat(title, expr, unit="short", x=0, y=0, w=4, h=4, thresholds=None, decimal
                          "overrides": []}}
     if decimals is not None:
         p["fieldConfig"]["defaults"]["decimals"] = decimals
+    if no_traffic:
+        # a ratio with no denominator is "unknown", not "0 % = everything failing": the query
+        # returns nothing (denominator filtered with > 0) and the tile says so in neutral grey
+        p["targets"] = [tgt(expr, instant=True)]
+        p["options"]["graphMode"] = "none"
+        p["fieldConfig"]["defaults"]["noValue"] = no_traffic
+        # empty tile takes the base (-inf) threshold colour: make that neutral grey and move the
+        # original base colour (red) to start at 0, so a real 0 % is still red
+        steps = p["fieldConfig"]["defaults"]["thresholds"]["steps"]
+        if steps and steps[0]["value"] is None:
+            steps[0] = {"color": steps[0]["color"], "value": 0}
+            steps.insert(0, {"color": "#5a5f6b", "value": None})
+        p["fieldConfig"]["defaults"]["mappings"] = [{"type": "special", "options": {
+            "match": "nan", "result": {"text": no_traffic, "color": "text"}}}]
     if links:
         p["links"] = links
     return p
@@ -139,15 +156,21 @@ p.append(row("🚆 Commuter outcomes — is money turning into tickets?", y)); y
 p += [
     stat("Booking completion (15m)",
          f'sum(increase(ticketing_booking_transitions_total{{status="CONFIRMED",{corr}}}[15m])) / '
-         f'clamp_min(sum(increase(ticketing_booking_transitions_total{{status="HELD",{corr}}}[15m])), 1)',
+         f'(sum(increase(ticketing_booking_transitions_total{{status="HELD",{corr}}}[15m])) > 0)',
          "percentunit", 0, y, thresholds=[{"color": RED, "value": None}, {"color": ORANGE, "value": 0.6},
                                           {"color": GREEN, "value": 0.8}], decimals=1,
-         desc="CONFIRMED / HELD over 15 min. Holds that never get paid (abandoned) also lower it."),
-    stat("Payment success (5m)",
+         desc="CONFIRMED / HELD over 15 min. Holds that never get paid (abandoned) also lower it. "
+              "Shows 'No traffic' when nobody booked in the window (not a fake 0 %).",
+         no_traffic="No traffic"),
+    stat("Payment success (5m, excl. duplicate taps)",
          f'sum(rate(ticketing_payments_total{{outcome="success",{corr}}}[5m])) / '
-         f'clamp_min(sum(rate(ticketing_payments_total{{{corr}}}[5m])), 0.0001)',
+         f'(sum(rate(ticketing_payments_total{{error_code!~"{DUP_TAP}",{corr}}}[5m])) > 0)',
          "percentunit", 4, y, thresholds=[{"color": RED, "value": None}, {"color": ORANGE, "value": 0.9},
-                                          {"color": GREEN, "value": 0.97}], decimals=1),
+                                          {"color": GREEN, "value": 0.97}], decimals=1,
+         desc="Successful payments / real payment attempts, last 5 min. Duplicate taps refused by the "
+              "idempotency guard (409 PAYMENT_IN_PROGRESS / BOOKING_NOT_PAYABLE) are protection working, "
+              "not failures: they are on the idempotency panel. 'No traffic' = no payments.",
+         no_traffic="No traffic"),
     stat("₹ in limbo NOW (paid, no ticket)", f'sum(ticketing_limbo_inr{{{corr}}}) or vector(0)', "currencyINR", 8, y,
          thresholds=[{"color": GREEN, "value": None}, {"color": RED, "value": 1}], decimals=0,
          desc="Rupees taken by the gateway where seat confirmation failed (REFUND_REQUIRED). Must be 0.",
@@ -217,9 +240,9 @@ y += 8
 p += [
     ts("Gateway error-budget burn rate (SLO 99%)", [
         tgt('(1 - (sum(rate(ticketing_gateway_requests_total{outcome="approved"}[5m])) / '
-            'clamp_min(sum(rate(ticketing_gateway_requests_total[5m])), 0.0001))) / 0.01', "burn 5m"),
+            '(sum(rate(ticketing_gateway_requests_total[5m]))) > 0)) / 0.01', "burn 5m"),
         tgt('(1 - (sum(rate(ticketing_gateway_requests_total{outcome="approved"}[30m])) / '
-            'clamp_min(sum(rate(ticketing_gateway_requests_total[30m])), 0.0001))) / 0.01', "burn 30m", "B")],
+            '(sum(rate(ticketing_gateway_requests_total[30m]))) > 0)) / 0.01', "burn 30m", "B")],
         "short", 0, y, 12, 8, desc="1 = spending budget exactly on schedule. Alert at 5m>10 AND 30m>5.",
         overrides=[]),
     traces_table("Slowest / failed gateway calls", TQL_SLOW_GW, 12, y, 12, 8),
@@ -248,7 +271,7 @@ p += [
             "{{service_name}}")], "reqps", 0, y, 8, 8),
     ts("5xx error ratio by service", [
         tgt('sum by (service_name) (rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[2m])) / '
-            'clamp_min(sum by (service_name) (rate(http_server_request_duration_seconds_count{http_route!="/health"}[2m])), 0.0001)',
+            '(sum by (service_name) (rate(http_server_request_duration_seconds_count{http_route!="/health"}[2m])) > 0)',
             "{{service_name}}")], "percentunit", 8, y, 8, 8),
     ts("p95 latency by service (exemplars)", [
         tgt('histogram_quantile(0.95, sum by (le, service_name) (rate(http_server_request_duration_seconds_bucket{http_route!="/health"}[2m])))',
