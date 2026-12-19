@@ -1719,7 +1719,7 @@
     {
       "id": 30,
       "type": "row",
-      "title": "🔎 Drill-down: one booking end to end (set the bookingId variable)",
+      "title": "🔎 Drill-down: one booking end to end (paste a bookingId in the box at the top)",
       "collapsed": false,
       "gridPos": {
         "x": 0,
@@ -1732,8 +1732,8 @@
     {
       "id": 31,
       "type": "table",
-      "title": "All traces touching this bookingId (create, pay, expiry links)",
-      "description": "",
+      "title": "Traces for this bookingId (create → hold → pay → gateway; open seat.hold_lost → Links for the expiry sweep)",
+      "description": "Paste a bookingId (from the logs on the right or the REFUND_REQUIRED row) into the bookingId box. Empty box = no traces.",
       "datasource": {
         "type": "tempo",
         "uid": "tempo"
@@ -1752,7 +1752,7 @@
           },
           "refId": "A",
           "queryType": "traceql",
-          "query": "{ span.booking.id = \"$booking_id\" || span.seat.expired_bookings = \"$booking_id\" }",
+          "query": "{ span.booking.id = \"$booking_id\" }",
           "limit": 20,
           "tableType": "traces"
         }
@@ -1761,7 +1761,7 @@
     {
       "id": 32,
       "type": "logs",
-      "title": "All logs for this bookingId (every service)",
+      "title": "Logs for this bookingId — every service (empty box = latest bookings, copy an id from here)",
       "description": "",
       "datasource": {
         "type": "loki",
@@ -1779,7 +1779,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "{service_namespace=\"mumbai-local\"} | bookingId=~\".+\" | bookingId=\"$booking_id\"",
+          "expr": "{service_namespace=\"mumbai-local\"} | bookingId=~\"${booking_id}.*\" | bookingId!=\"\"",
           "refId": "A",
           "queryType": "range"
         }

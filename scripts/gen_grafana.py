@@ -266,12 +266,16 @@ p += [
 ]
 y += 8
 
-p.append(row("🔎 Drill-down: one booking end to end (set the bookingId variable)", y)); y += 1
+p.append(row("🔎 Drill-down: one booking end to end (paste a bookingId in the box at the top)", y)); y += 1
 p += [
-    traces_table("All traces touching this bookingId (create, pay, expiry links)",
-                 '{ span.booking.id = "$booking_id" || span.seat.expired_bookings = "$booking_id" }', 0, y, 12, 9),
-    logs("All logs for this bookingId (every service)",
-         '{service_namespace="mumbai-local"} | bookingId=~".+" | bookingId="$booking_id"', 12, y, 12, 9),
+    # exact match on a dictionary-encoded column: cheap even when the box is empty (returns nothing)
+    traces_table("Traces for this bookingId (create → hold → pay → gateway; open seat.hold_lost → Links for the expiry sweep)",
+                 '{ span.booking.id = "$booking_id" }', 0, y, 12, 9,
+                 desc="Paste a bookingId (from the logs on the right or the REFUND_REQUIRED row) into the "
+                      "bookingId box. Empty box = no traces."),
+    # empty box: newest booking log lines from every service (pick an id); filled: that booking only
+    logs("Logs for this bookingId — every service (empty box = latest bookings, copy an id from here)",
+         '{service_namespace="mumbai-local"} | bookingId=~"${booking_id}.*" | bookingId!=""', 12, y, 12, 9),
 ]
 y += 9
 
