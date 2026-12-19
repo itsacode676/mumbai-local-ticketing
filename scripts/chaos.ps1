@@ -7,6 +7,7 @@
   .\scripts\chaos.ps1 -Gateway mystery                # ok | down | slow | flaky | limbo | mystery
   .\scripts\chaos.ps1 -NotifyDelay 3 -NotifyFail 0.5  # slow + drop notifications
   .\scripts\chaos.ps1 -Reset                          # everything back to healthy
+  .\scripts\chaos.ps1 -ResetTickets                   # all seats free again, bookings/payments cleared (INR in limbo -> 0)
   .\scripts\chaos.ps1 -Traffic rush -Rps 3 -Duration 120   # drive commuter traffic (needs uv)
   .\scripts\chaos.ps1 -Limbo                          # force REFUND_REQUIRED cases deterministically
 #>
@@ -15,6 +16,7 @@ param(
   [double]$NotifyDelay = -1,
   [double]$NotifyFail = -1,
   [switch]$Reset,
+  [switch]$ResetTickets,
   [switch]$Status,
   [switch]$Limbo,
   [ValidateSet("steady", "rush", "chaos")] [string]$Traffic,
@@ -49,6 +51,23 @@ function Set-Notify($d, $f) {
 }
 
 if ($Reset) { Set-GatewayMode "ok"; Set-Notify 0.5 0.10 }
+if ($ResetTickets) {
+  # All seats AVAILABLE again; bookings / payments / notifications emptied. Telemetry history
+  # (Prometheus, Loki, Tempo) is kept. FK checks off for this session only, so it also works
+  # while rush traffic is still inserting rows.
+  $sql = "SET SESSION FOREIGN_KEY_CHECKS=0; " +
+         "UPDATE seat_db.seats SET status='AVAILABLE', booking_id=NULL, hold_expires_at=NULL, hold_traceparent=NULL; " +
+         "DELETE FROM booking_db.booking_seats; DELETE FROM booking_db.idempotency_keys; DELETE FROM booking_db.bookings; " +
+         "DELETE FROM payment_db.idempotency_keys; DELETE FROM payment_db.payments; " +
+         "DELETE FROM notification_db.notifications; SET SESSION FOREIGN_KEY_CHECKS=1; " +
+         "SELECT COUNT(*) AS seats_available FROM seat_db.seats WHERE status='AVAILABLE';"
+  # SQL goes in on stdin and the password via MYSQL_PWD inside the container: no quoting
+  # problems and no "password on the command line" warning (which PowerShell 5.1 treats as an error)
+  $sql | docker exec -i ticket-mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -N' |
+    ForEach-Object { Write-Host "seats available: $_" }
+  if ($LASTEXITCODE -ne 0) { throw "ticket reset failed (is the stack running?)" }
+  Write-Host "tickets reset: all seats available, bookings/payments/notifications cleared (INR in limbo -> 0 within ~20 s)" -ForegroundColor Yellow
+}
 if ($Gateway) { Set-GatewayMode $Gateway }
 if ($NotifyDelay -ge 0 -or $NotifyFail -ge 0) {
   Set-Notify ([math]::Max($NotifyDelay, 0)) ([math]::Max($NotifyFail, 0))

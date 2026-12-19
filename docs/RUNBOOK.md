@@ -112,6 +112,6 @@ Idempotency conflicts > 25 % of pay attempts (≥ 20). Rush-hour baseline ≈ 15
 docker compose up --build -d                 # everything
 python scripts/gen_grafana.py                # after editing dashboards/alerts (Grafana reloads dashboards in 30 s; restart grafana for alerts)
 python scripts/sync_shared.py                # after editing services/_shared/*.py, then rebuild
-.\scripts\chaos.ps1 -Status | -Reset | -Gateway <mode> | -Limbo | -Traffic rush
+.\scripts\chaos.ps1 -Status | -Reset | -ResetTickets | -Gateway <mode> | -Limbo | -Traffic rush
 docker compose logs -f alert-sink            # delivered alert notifications
 ```
