@@ -1,0 +1,842 @@
+{
+  "apiVersion": 1,
+  "groups": [
+    {
+      "orgId": 1,
+      "name": "mumbai-local-slo",
+      "folder": "Mumbai Local SRE",
+      "interval": "30s",
+      "rules": [
+        {
+          "uid": "paid-without-ticket",
+          "title": "🚨 Paid without ticket (REFUND_REQUIRED)",
+          "condition": "Z",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "sum(increase(ticketing_refund_required_total[5m])) or vector(0)",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "B",
+                "expr": "sum(increase(ticketing_refund_required_inr_total[5m])) or vector(0)",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "L",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "L",
+                "expr": "sum(ticketing_limbo_inr) or vector(0)",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "math",
+                "expression": "$A > 0",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "Z",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "Z",
+                "type": "threshold",
+                "expression": "C",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            }
+          ],
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "annotations": {
+            "summary": "{{ printf \"%.0f\" $values.A.Value }} commuter(s) charged without a ticket — ₹{{ printf \"%.0f\" $values.B.Value }} in 5m (₹{{ printf \"%.0f\" $values.L.Value }} total un-refunded)",
+            "description": "Gateway approved the payment but seat-service had already released the hold (HOLD_EXPIRED on confirm). Money is in limbo and must be refunded. Usual cause: payment gateway latency close to / above the 30s hold. Open the traces: booking.refund_required span → payment.gateway.charge duration → seat.hold_lost link → seat.expiry_sweep.",
+            "runbook_url": "docs/RUNBOOK.md#paid-without-ticket",
+            "dashboard": "http://localhost:3000/d/mumbai-local-sre",
+            "tempo_traces": "http://localhost:3000/explore?schemaVersion=1&orgId=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22tempo%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22tempo%22%7D%2C%22query%22%3A%22%7B%20span.ticketing.refund_required%20%3D%20true%20%7D%22%2C%22queryType%22%3A%22traceql%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-30m%22%2C%22to%22%3A%22now%22%7D%7D%7D",
+            "loki_logs": "http://localhost:3000/explore?schemaVersion=1&orgId=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22loki%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22loki%22%2C%22uid%22%3A%22loki%22%7D%2C%22expr%22%3A%22%7Bservice_name%3D%5C%22booking-service%5C%22%7D%20%7C%20error_code%3D%5C%22REFUND_REQUIRED%5C%22%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-30m%22%2C%22to%22%3A%22now%22%7D%7D%7D"
+          },
+          "labels": {
+            "severity": "critical",
+            "team": "payments",
+            "service": "mumbai-local"
+          },
+          "dashboardUid": "mumbai-local-sre"
+        },
+        {
+          "uid": "gateway-slo-burn",
+          "title": "🔥 Payment gateway SLO burn rate (fast)",
+          "condition": "Z",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "(1 - (sum(rate(ticketing_gateway_requests_total{outcome=\"approved\"}[5m])) / clamp_min(sum(rate(ticketing_gateway_requests_total[5m])), 0.0001))) / 0.01",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 1800,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "B",
+                "expr": "(1 - (sum(rate(ticketing_gateway_requests_total{outcome=\"approved\"}[30m])) / clamp_min(sum(rate(ticketing_gateway_requests_total[30m])), 0.0001))) / 0.01",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "T",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "T",
+                "expr": "sum(increase(ticketing_gateway_requests_total[5m])) or vector(0)",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "math",
+                "expression": "($A > 10) && ($B > 5) && ($T >= 10)",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "Z",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "Z",
+                "type": "threshold",
+                "expression": "C",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            }
+          ],
+          "for": "1m",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "annotations": {
+            "summary": "Gateway failing: burning error budget {{ printf \"%.1f\" $values.A.Value }}x (5m) / {{ printf \"%.1f\" $values.B.Value }}x (30m)",
+            "description": "Gateway success SLO is 99%. Multi-window burn (5m > 10x AND 30m > 5x) with a low-traffic guard (>= 10 gateway calls in 5m). Check error_code breakdown (GATEWAY_DOWN / INTERMITTENT / MYSTERY / TIMEOUT).",
+            "runbook_url": "docs/RUNBOOK.md#gateway-slo",
+            "dashboard": "http://localhost:3000/d/mumbai-local-sre",
+            "tempo_traces": "http://localhost:3000/explore?schemaVersion=1&orgId=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22tempo%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22tempo%22%7D%2C%22query%22%3A%22%7B%20name%20%3D%20%5C%22payment.gateway.charge%5C%22%20%26%26%20status%20%3D%20error%20%7D%22%2C%22queryType%22%3A%22traceql%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-30m%22%2C%22to%22%3A%22now%22%7D%7D%7D",
+            "loki_logs": "http://localhost:3000/explore?schemaVersion=1&orgId=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22loki%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22loki%22%2C%22uid%22%3A%22loki%22%7D%2C%22expr%22%3A%22%7Bservice_name%3D%5C%22payment-service%5C%22%7D%20%7C%20gateway_outcome%21%3D%5C%22approved%5C%22%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-30m%22%2C%22to%22%3A%22now%22%7D%7D%7D"
+          },
+          "labels": {
+            "severity": "critical",
+            "team": "payments",
+            "service": "mumbai-local"
+          },
+          "dashboardUid": "mumbai-local-sre"
+        },
+        {
+          "uid": "gateway-latency-slo",
+          "title": "🐢 Payment gateway p95 latency > 2s",
+          "condition": "Z",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "(histogram_quantile(0.95, sum by (le) (rate(ticketing_gateway_duration_seconds_bucket[5m]))) >= 0) or vector(0)",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "T",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "T",
+                "expr": "sum(increase(ticketing_gateway_requests_total[5m])) or vector(0)",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "math",
+                "expression": "($A > 2) && ($T >= 10)",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "Z",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "Z",
+                "type": "threshold",
+                "expression": "C",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            }
+          ],
+          "for": "2m",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "annotations": {
+            "summary": "Gateway p95 = {{ printf \"%.2f\" $values.A.Value }}s (SLO 2s)",
+            "description": "Slow gateway calls hold the pay lock and eat into the 30s seat hold; sustained slowness leads to REFUND_REQUIRED. Exemplars on the gateway latency panel open the slowest traces.",
+            "runbook_url": "docs/RUNBOOK.md#gateway-latency",
+            "dashboard": "http://localhost:3000/d/mumbai-local-sre",
+            "tempo_traces": "http://localhost:3000/explore?schemaVersion=1&orgId=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22tempo%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22tempo%22%7D%2C%22query%22%3A%22%7B%20name%20%3D%20%5C%22payment.gateway.charge%5C%22%20%26%26%20duration%20%3E%202s%20%7D%22%2C%22queryType%22%3A%22traceql%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-30m%22%2C%22to%22%3A%22now%22%7D%7D%7D"
+          },
+          "labels": {
+            "severity": "warning",
+            "team": "payments",
+            "service": "mumbai-local"
+          },
+          "dashboardUid": "mumbai-local-sre"
+        },
+        {
+          "uid": "hold-expiry-spike",
+          "title": "⏳ High seat hold-expiry spike",
+          "condition": "Z",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "sum(increase(ticketing_seat_hold_expiries_total[5m])) or vector(0)",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "H",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "H",
+                "expr": "sum(increase(ticketing_seat_holds_total{result=\"held\"}[5m])) or vector(0)",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "math",
+                "expression": "($H >= 5) && ($A > 0.3 * $H)",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "Z",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "Z",
+                "type": "threshold",
+                "expression": "C",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            }
+          ],
+          "for": "2m",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "annotations": {
+            "summary": "{{ printf \"%.0f\" $values.A.Value }} seats expired vs {{ printf \"%.0f\" $values.H.Value }} holds in 5m",
+            "description": "More than 30% of holds are expiring unpaid (guard: >= 5 holds in 5m). Commuters are abandoning or payments are too slow/failing. Correlate with gateway latency; expiry sweep spans link to the original bookings.",
+            "runbook_url": "docs/RUNBOOK.md#hold-expiry",
+            "dashboard": "http://localhost:3000/d/mumbai-local-sre",
+            "tempo_traces": "http://localhost:3000/explore?schemaVersion=1&orgId=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22tempo%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22tempo%22%7D%2C%22query%22%3A%22%7B%20name%20%3D%20%5C%22seat.expiry_sweep%5C%22%20%7D%22%2C%22queryType%22%3A%22traceql%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-30m%22%2C%22to%22%3A%22now%22%7D%7D%7D",
+            "loki_logs": "http://localhost:3000/explore?schemaVersion=1&orgId=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22loki%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22loki%22%2C%22uid%22%3A%22loki%22%7D%2C%22expr%22%3A%22%7Bservice_name%3D%5C%22seat-service%5C%22%7D%20%7C%3D%20%5C%22hold%20expired%5C%22%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-30m%22%2C%22to%22%3A%22now%22%7D%7D%7D"
+          },
+          "labels": {
+            "severity": "warning",
+            "team": "sre",
+            "service": "mumbai-local"
+          },
+          "dashboardUid": "mumbai-local-sre"
+        },
+        {
+          "uid": "service-5xx",
+          "title": "❌ Service 5xx error ratio > 5%",
+          "condition": "Z",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "(sum by (service_name) (rate(http_server_request_duration_seconds_count{http_response_status_code=~\"5..\"}[5m])) / clamp_min(sum by (service_name) (rate(http_server_request_duration_seconds_count{http_route!=\"/health\"}[5m])), 0.0001)) or (0 * sum by (service_name) (rate(http_server_request_duration_seconds_count{http_route!=\"/health\"}[5m])))",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "T",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "T",
+                "expr": "sum by (service_name) (increase(http_server_request_duration_seconds_count{http_route!=\"/health\"}[5m]))",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "math",
+                "expression": "($A > 0.05) && ($T >= 10)",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "Z",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "Z",
+                "type": "threshold",
+                "expression": "C",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            }
+          ],
+          "for": "2m",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "annotations": {
+            "summary": "{{ $labels.service_name }} 5xx ratio {{ with $values.A }}{{ humanizePercentage .Value }}{{ end }}",
+            "description": "Per-service 5xx ratio with a 10-request traffic guard. Open Tempo filtered on the service and status=error.",
+            "runbook_url": "docs/RUNBOOK.md#service-5xx",
+            "dashboard": "http://localhost:3000/d/mumbai-local-sre",
+            "tempo_traces": "http://localhost:3000/explore?schemaVersion=1&orgId=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22tempo%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22tempo%22%7D%2C%22query%22%3A%22%7B%20status%20%3D%20error%20%26%26%20kind%20%3D%20server%20%7D%22%2C%22queryType%22%3A%22traceql%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-30m%22%2C%22to%22%3A%22now%22%7D%7D%7D"
+          },
+          "labels": {
+            "severity": "warning",
+            "team": "sre",
+            "service": "mumbai-local"
+          },
+          "dashboardUid": "mumbai-local-sre"
+        },
+        {
+          "uid": "notification-drops",
+          "title": "📭 Notification drops > 20%",
+          "condition": "Z",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "sum(increase(ticketing_notification_dispatch_total{result=\"failed\"}[5m])) or vector(0)",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "T",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "T",
+                "expr": "sum(increase(ticketing_notification_dispatch_total[5m])) or vector(0)",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "math",
+                "expression": "($T >= 5) && ($A > 0.2 * $T)",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "Z",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "Z",
+                "type": "threshold",
+                "expression": "C",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            }
+          ],
+          "for": "2m",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "annotations": {
+            "summary": "{{ printf \"%.0f\" $values.A.Value }}/{{ printf \"%.0f\" $values.T.Value }} confirmations not delivered (5m)",
+            "description": "Booking still succeeds (best-effort), but commuters do not get their ticket message. Check notification-service latency/503s.",
+            "runbook_url": "docs/RUNBOOK.md#notification-drops",
+            "dashboard": "http://localhost:3000/d/mumbai-local-sre",
+            "tempo_traces": "http://localhost:3000/explore?schemaVersion=1&orgId=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22tempo%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22tempo%22%7D%2C%22query%22%3A%22%7B%20resource.service.name%20%3D%20%5C%22notification-service%5C%22%20%26%26%20status%20%3D%20error%20%7D%22%2C%22queryType%22%3A%22traceql%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-30m%22%2C%22to%22%3A%22now%22%7D%7D%7D"
+          },
+          "labels": {
+            "severity": "warning",
+            "team": "sre",
+            "service": "mumbai-local"
+          },
+          "dashboardUid": "mumbai-local-sre"
+        },
+        {
+          "uid": "duplicate-storm",
+          "title": "🔁 Double-tap / duplicate-booking storm",
+          "condition": "Z",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "sum(increase(ticketing_idempotency_events_total{result!=\"replay\"}[5m])) or vector(0)",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "P",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "P",
+                "expr": "sum(increase(ticketing_payments_total[5m])) or vector(0)",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "intervalMs": 15000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "math",
+                "expression": "($A >= 20) && ($A > 0.25 * $P)",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "Z",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "Z",
+                "type": "threshold",
+                "expression": "C",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            }
+          ],
+          "for": "2m",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "annotations": {
+            "summary": "{{ printf \"%.0f\" $values.A.Value }} idempotency conflicts vs {{ printf \"%.0f\" $values.P.Value }} pay attempts (5m)",
+            "description": "More than 25% of pay attempts are double-tap conflicts (409 in-progress / 422 key reuse). Normal rush-hour baseline is ~15%. Not money-losing (idempotency holds) but signals UX / latency trouble: slow payments make commuters tap again. Seat contention (SEAT_UNAVAILABLE) is excluded on purpose - it is normal at rush hour.",
+            "runbook_url": "docs/RUNBOOK.md#duplicate-storm",
+            "dashboard": "http://localhost:3000/d/mumbai-local-sre",
+            "tempo_traces": "http://localhost:3000/explore?schemaVersion=1&orgId=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22tempo%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22tempo%22%7D%2C%22query%22%3A%22%7B%20span.idempotency.result%20%3D~%20%5C%22.%2B_4..%5C%22%20%7D%22%2C%22queryType%22%3A%22traceql%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-30m%22%2C%22to%22%3A%22now%22%7D%7D%7D"
+          },
+          "labels": {
+            "severity": "warning",
+            "team": "sre",
+            "service": "mumbai-local"
+          },
+          "dashboardUid": "mumbai-local-sre"
+        }
+      ]
+    }
+  ],
+  "policies": [
+    {
+      "orgId": 1,
+      "receiver": "mumbai-local-sre",
+      "group_by": [
+        "alertname",
+        "service_name"
+      ],
+      "group_wait": "10s",
+      "group_interval": "1m",
+      "repeat_interval": "30m"
+    }
+  ],
+  "contactPoints": [
+    {
+      "orgId": 1,
+      "name": "mumbai-local-sre",
+      "receivers": [
+        {
+          "uid": "mumbai-local-webhook",
+          "type": "webhook",
+          "settings": {
+            "url": "http://alert-sink:8080/alerts",
+            "httpMethod": "POST"
+          },
+          "disableResolveMessage": false
+        }
+      ]
+    }
+  ]
+}

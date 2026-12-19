@@ -1,3 +1,16 @@
+# Mumbai Local Ticketing - OpenTelemetry Collector (contrib 0.114)
+#
+#   apps --OTLP--> [ingest]  memory guard -> drop /health -> PII redaction (2nd line of defence)
+#                     |--> spanmetrics + servicegraph  (RED + service map from 100% of spans)
+#                     '--> [sampled] tail_sampling: keep ALL errors / slow / REFUND_REQUIRED /
+#                                    expiry sweeps, 20% of routine 200s  --> Tempo
+#   logs   --> drop /health access logs -> PII redaction --> Loki (OTLP, low-cardinality labels)
+#   metrics--> cardinality guard (strip bookingId/seat/email/idem-key labels) --> Prometheus
+#              (OpenMetrics with exemplars -> click a spike, land on the Tempo trace)
+#
+# Savings are measured by the Collector itself (:8888, scraped by Prometheus):
+#   otelcol_receiver_accepted_spans_total  vs  otelcol_exporter_sent_spans_total{exporter="otlp/tempo"}
+#   otelcol_receiver_accepted_log_records_total vs otelcol_exporter_sent_log_records_total
 
 receivers:
   otlp:
@@ -8,7 +21,127 @@ receivers:
         endpoint: 0.0.0.0:4318
 
 processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 200
+    spike_limit_mib: 50
+
   batch:
+    send_batch_size: 1024
+    timeout: 2s
+
+  # Only service.* / deployment.* resource attributes become Prometheus labels / Loki labels.
+  resource/clean:
+    attributes:
+      - { key: telemetry.sdk.language, action: delete }
+      - { key: telemetry.sdk.name, action: delete }
+      - { key: telemetry.sdk.version, action: delete }
+      - { key: telemetry.auto.version, action: delete }
+
+  # ---- noise: Docker / nginx health probes every 10 s on every service -------------------
+  filter/drop_health:
+    error_mode: ignore
+    traces:
+      span:
+        - 'attributes["url.path"] == "/health"'
+        - 'attributes["http.route"] == "/health"'
+        - 'IsMatch(name, "^GET /health( http (send|receive))?$")'
+        # pool "connect" spans from SQLAlchemy: noise unless the DB connection failed
+        - 'name == "connect" and status.code != STATUS_CODE_ERROR'
+    logs:
+      log_record:
+        - 'attributes["url_path"] == "/health"'
+        # successful access-log lines duplicate RED metrics + traces: keep only 4xx/5xx ones.
+        # Business events (booking created/confirmed, REFUND_REQUIRED, gateway outcome...) stay.
+        - 'attributes["http_status"] != nil and attributes["http_status"] < 400'
+
+  # ---- PII: mask e-mails / Indian mobile numbers anywhere, drop raw e-mail fields --------
+  transform/redact_pii:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - delete_key(attributes, "customerEmail")
+          - delete_key(attributes, "customer_email")
+          - delete_key(attributes, "enduser.email")
+          - replace_all_patterns(attributes, "value", "([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,})", "$${1}***@$${2}")
+          - replace_all_patterns(attributes, "value", "\\b([6-9])[0-9]{5}([0-9]{4})\\b", "$${1}*****$${2}")
+      - context: spanevent
+        statements:
+          - replace_all_patterns(attributes, "value", "([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,})", "$${1}***@$${2}")
+    log_statements:
+      - context: log
+        statements:
+          - delete_key(attributes, "customerEmail")
+          - delete_key(attributes, "customer_email")
+          - delete_key(attributes, "recipient")
+          - replace_pattern(body, "([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,})", "$${1}***@$${2}")
+          - replace_all_patterns(attributes, "value", "([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,})", "$${1}***@$${2}")
+          - replace_pattern(body, "\\b([6-9])[0-9]{5}([0-9]{4})\\b", "$${1}*****$${2}")
+
+  # ---- metrics cardinality guard: these must NEVER be Prometheus labels -------------------
+  transform/cardinality_guard:
+    error_mode: ignore
+    metric_statements:
+      - context: datapoint
+        statements:
+          - delete_matching_keys(attributes, "(?i)^(booking[._]?id|seat[._]?no|seats|customer[._]?email|email|idem(potency)?[._]?key|trace[._]?id|span[._]?id|user[._]?id|request[._]?id|correlation[._]?id|app[._]correlation_id)$")
+
+  # ---- quality-aware tail sampling ---------------------------------------------------------
+  tail_sampling:
+    decision_wait: 15s          # pay flow can take ~8 s (gateway slow + timeouts)
+    num_traces: 20000
+    expected_new_traces_per_sec: 50
+    policies:
+      - name: keep-errors
+        type: status_code
+        status_code: { status_codes: [ERROR] }
+      - name: keep-refund-required          # money in limbo: never sample away
+        type: boolean_attribute
+        boolean_attribute: { key: ticketing.refund_required, value: true }
+      - name: keep-slow
+        type: latency
+        latency: { threshold_ms: 1000 }
+      - name: keep-business-errors          # 409 / 422 / 503 with an app error code
+        type: string_attribute
+        string_attribute: { key: app.error_code, values: [".+"], enabled_regex_matching: true }
+      - name: keep-expiry-sweeps            # span links back to the bookings
+        type: numeric_attribute
+        numeric_attribute: { key: seat.expired_count, min_value: 1, max_value: 1000000 }
+      - name: keep-all-transactions         # every booking + rupee movement traced end to end
+        type: string_attribute             # (span links from expiry / refund point at these)
+        string_attribute: { key: http.route, values: ["^/api/v1/bookings$", ".*/pay$", ".*/cancel$", "/api/v1/payments", "/charge", "/api/v1/seats/(hold|confirm|release)"], enabled_regex_matching: true }
+      - name: keep-admin-fault-injection
+        type: string_attribute
+        string_attribute: { key: http.route, values: ["/admin/.*"], enabled_regex_matching: true }
+      - name: routine-reads-20pct           # GET seat maps / booking lookups / notifications
+        type: probabilistic
+        probabilistic: { sampling_percentage: 20 }
+
+connectors:
+  forward/sampling: {}
+
+  # RED metrics computed from 100% of spans BEFORE sampling (accurate even at 20% sampling)
+  spanmetrics:
+    histogram:
+      unit: s
+      explicit:
+        buckets: [5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2s, 3s, 5s, 8s, 10s]
+    dimensions:
+      - name: http.response.status_code
+      - name: app.error_code
+    exemplars:
+      enabled: true
+    metrics_flush_interval: 15s
+
+  # Service graph (Grafana "Service Graph" / node graph in Tempo datasource)
+  servicegraph:
+    latency_histogram_buckets: [10ms, 50ms, 100ms, 250ms, 500ms, 1s, 2s, 5s, 10s]
+    dimensions: []
+    virtual_node_peer_attributes: [db.name, db.system, peer.service]
+    store:
+      ttl: 10s
+      max_items: 5000
 
 exporters:
   otlp/tempo:
@@ -21,23 +154,33 @@ exporters:
 
   prometheus:
     endpoint: 0.0.0.0:8889
-
-  debug:
-    verbosity: basic
+    enable_open_metrics: true          # required for exemplars (trace_id) on the scrape
+    metric_expiration: 10m
+    resource_to_telemetry_conversion:
+      enabled: true                    # service_name / service_namespace / deployment_environment labels
 
 service:
+  telemetry:
+    metrics:
+      level: detailed
+      address: 0.0.0.0:8888
   pipelines:
-    traces:
+    traces/ingest:
       receivers: [otlp]
-      processors: [batch]
-      exporters: [otlp/tempo, debug]
+      processors: [memory_limiter, filter/drop_health, transform/redact_pii, resource/clean]
+      exporters: [spanmetrics, servicegraph, forward/sampling]
+
+    traces/sampled:
+      receivers: [forward/sampling]
+      processors: [tail_sampling, batch]
+      exporters: [otlp/tempo]
 
     metrics:
-      receivers: [otlp]
-      processors: [batch]
-      exporters: [prometheus, debug]
+      receivers: [otlp, spanmetrics, servicegraph]
+      processors: [memory_limiter, resource/clean, transform/cardinality_guard, batch]
+      exporters: [prometheus]
 
     logs:
       receivers: [otlp]
-      processors: [batch]
-      exporters: [otlphttp/loki, debug]
+      processors: [memory_limiter, filter/drop_health, transform/redact_pii, resource/clean, batch]
+      exporters: [otlphttp/loki]

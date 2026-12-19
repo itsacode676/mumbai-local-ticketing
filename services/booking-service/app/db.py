@@ -15,7 +15,7 @@ from sqlalchemy import (Column, DateTime, ForeignKey, Index, Integer, MetaData,
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
-from . import config
+from . import config, telemetry
 
 metadata = MetaData()
 
@@ -31,6 +31,9 @@ bookings = Table(
     Column("pay_lock", String(100), nullable=True),         # Idempotency-Key of the payment in flight
     Column("pay_locked_at", DateTime, nullable=True),
     Column("payment_id", String(64), nullable=True),        # ID from Payment service (no FK)
+    # Observability: set when money was taken but the seats could not be confirmed
+    # (REFUND_REQUIRED / "paid without ticket"). Lets us report INR in limbo right now.
+    Column("refund_required_at", DateTime, nullable=True),
     Column("created_at", DateTime, nullable=False),
     Column("updated_at", DateTime, nullable=False),
     Index("ix_bookings_status_expiry", "status", "hold_expires_at"),
@@ -71,6 +74,7 @@ def init_engine(url: str | None = None) -> Engine:
     # (common when containers start together), this raises and the next request simply
     # tries again, instead of keeping an engine whose tables were never created.
     metadata.create_all(engine)
+    telemetry.instrument_engine(engine)     # MySQL spans (statement text only, no bound values)
     _engine = engine
     return _engine
 
@@ -185,6 +189,33 @@ def expire_due_bookings(now: datetime, stale_before: datetime) -> int:
             .values(status="EXPIRED", updated_at=now))
     with get_engine().begin() as conn:
         return conn.execute(stmt).rowcount
+
+
+def mark_refund_required(booking_id: str, payment_id: str | None, now: datetime) -> None:
+    """Money was taken but no ticket was issued: remember it until someone refunds it."""
+    stmt = (update(bookings)
+            .where(bookings.c.id == booking_id)
+            .values(refund_required_at=now, payment_id=payment_id, updated_at=now))
+    with get_engine().begin() as conn:
+        conn.execute(stmt)
+
+
+def count_by_event_status() -> list[tuple[int, str, int]]:
+    """(event_id, status, count) - feeds the bounded ticketing.bookings.current gauge."""
+    with get_engine().connect() as conn:
+        return [tuple(r) for r in conn.execute(
+            select(bookings.c.event_id, bookings.c.status, func.count())
+            .group_by(bookings.c.event_id, bookings.c.status)).all()]
+
+
+def limbo_by_event() -> list[tuple[int, int, float]]:
+    """(event_id, bookings, INR) still waiting for a refund (paid, no ticket)."""
+    with get_engine().connect() as conn:
+        rows = conn.execute(
+            select(bookings.c.event_id, func.count(), func.coalesce(func.sum(bookings.c.amount), 0))
+            .where(bookings.c.refund_required_at.is_not(None))
+            .group_by(bookings.c.event_id)).all()
+    return [(int(e), int(n), float(a)) for e, n, a in rows]
 
 
 def count_by_status() -> dict[str, int]:

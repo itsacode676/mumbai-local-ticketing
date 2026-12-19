@@ -1,12 +1,29 @@
 
 global:
-  scrape_interval: 15s
+  scrape_interval: 10s
+  evaluation_interval: 10s
 
 scrape_configs:
   - job_name: prometheus
     static_configs:
       - targets: ["localhost:9090"]
 
+  # Application + span/servicegraph metrics translated from OTLP by the Collector.
+  # Served as OpenMetrics so exemplars (trace_id) are kept.
   - job_name: otel-collector
+    honor_labels: true
     static_configs:
       - targets: ["otel-collector:8889"]
+
+  # The Collector's own telemetry: accepted vs exported spans/logs = sampling & filtering savings
+  - job_name: otel-collector-self
+    static_configs:
+      - targets: ["otel-collector:8888"]
+
+  # Storage-side proof of savings
+  - job_name: tempo
+    static_configs:
+      - targets: ["tempo:3200"]
+  - job_name: loki
+    static_configs:
+      - targets: ["loki:3100"]

@@ -1,6 +1,10 @@
 
 apiVersion: 1
 
+# Correlation wiring (the "three pillars" are linked both ways):
+#   Prometheus exemplar (trace_id)  -> Tempo trace
+#   Tempo span                      -> Loki logs of that service + trace  (and -> Prometheus metrics)
+#   Loki log line (trace_id field)  -> Tempo trace ; correlationId -> Tempo search
 datasources:
   - name: Prometheus
     uid: prometheus
@@ -9,6 +13,12 @@ datasources:
     url: http://prometheus:9090
     isDefault: true
     editable: true
+    jsonData:
+      httpMethod: POST
+      exemplarTraceIdDestinations:
+        - name: trace_id
+          datasourceUid: tempo
+          urlDisplayLabel: "Open trace in Tempo"
 
   - name: Tempo
     uid: tempo
@@ -16,6 +26,35 @@ datasources:
     access: proxy
     url: http://tempo:3200
     editable: true
+    jsonData:
+      nodeGraph:
+        enabled: true
+      serviceMap:
+        datasourceUid: prometheus
+      search:
+        hide: false
+      lokiSearch:
+        datasourceUid: loki
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+        customQuery: true
+        query: '{service_name="$${__span.tags["service.name"]}"} | trace_id="$${__span.traceId}"'
+      tracesToMetrics:
+        datasourceUid: prometheus
+        spanStartTimeShift: "-10m"
+        spanEndTimeShift: "10m"
+        tags:
+          - key: service.name
+            value: service_name
+        queries:
+          - name: "Request rate"
+            query: 'sum by (span_name) (rate(traces_span_metrics_calls_total{$$__tags}[1m]))'
+          - name: "Error rate"
+            query: 'sum by (span_name) (rate(traces_span_metrics_calls_total{$$__tags, status_code="STATUS_CODE_ERROR"}[1m]))'
+          - name: "p95 latency"
+            query: 'histogram_quantile(0.95, sum by (le, span_name) (rate(traces_span_metrics_duration_seconds_bucket{$$__tags}[1m])))'
 
   - name: Loki
     uid: loki
@@ -23,3 +62,18 @@ datasources:
     access: proxy
     url: http://loki:3100
     editable: true
+    jsonData:
+      maxLines: 1000
+      derivedFields:
+        - name: TraceID
+          matcherType: label
+          matcherRegex: trace_id
+          datasourceUid: tempo
+          url: '$${__value.raw}'
+          urlDisplayLabel: "Open trace"
+        - name: CorrelationID
+          matcherType: label
+          matcherRegex: correlationId
+          datasourceUid: tempo
+          url: '{span.app.correlation_id="$${__value.raw}"}'
+          urlDisplayLabel: "Find traces for this correlation id"

@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS bookings (
   pay_lock        VARCHAR(100)  NULL,                 -- Idempotency-Key of the payment in flight
   pay_locked_at   DATETIME      NULL,
   payment_id      VARCHAR(64)   NULL,                 -- ID owned by Payment service (no FK)
+  refund_required_at DATETIME   NULL,                 -- paid but no ticket (money in limbo)
   created_at      DATETIME      NOT NULL,
   updated_at      DATETIME      NOT NULL,
   PRIMARY KEY (id),

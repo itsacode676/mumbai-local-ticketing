@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS seats (
     status          VARCHAR(10) NOT NULL DEFAULT 'AVAILABLE',
     booking_id      VARCHAR(64) NULL,
     hold_expires_at DATETIME    NULL,
+    -- W3C traceparent of the request that placed the hold. The expiry job turns it into an
+    -- OpenTelemetry Span Link, so a released hold points back to the booking that made it.
+    hold_traceparent VARCHAR(64) NULL,
     PRIMARY KEY (event_id, seat_no),
     CONSTRAINT fk_seats_event FOREIGN KEY (event_id) REFERENCES events (id),
     CONSTRAINT ck_seats_status CHECK (status IN ('AVAILABLE', 'HELD', 'SOLD'))
