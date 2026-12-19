@@ -27,12 +27,24 @@ $gw = "http://localhost:8005"
 $notif = "http://localhost:8004"
 $booking = "http://localhost:8001/api/v1/bookings"
 
+# Windows PowerShell 5.1 reuses pooled keep-alive connections that uvicorn has already closed,
+# which fails randomly with "The underlying connection was closed". Never reuse connections.
+$PSDefaultParameterValues['Invoke-RestMethod:DisableKeepAlive'] = $true
+$PSDefaultParameterValues['Invoke-RestMethod:UseBasicParsing'] = $true
+
+function Invoke-Admin($uri, $body) {
+  # admin calls are idempotent: retry once on a transient connection error
+  for ($i = 1; $i -le 2; $i++) {
+    try { return Invoke-RestMethod -Method Post -Uri $uri -ContentType "application/json" -Body ($body | ConvertTo-Json) }
+    catch { if ($i -eq 2) { throw }; Start-Sleep -Milliseconds 500 }
+  }
+}
 function Set-GatewayMode($m) {
-  $r = Invoke-RestMethod -Method Post -Uri "$gw/admin/mode" -ContentType "application/json" -Body (@{ mode = $m } | ConvertTo-Json)
+  $r = Invoke-Admin "$gw/admin/mode" @{ mode = $m }
   Write-Host "gateway mode -> $($r.mode)" -ForegroundColor Yellow
 }
 function Set-Notify($d, $f) {
-  $r = Invoke-RestMethod -Method Post -Uri "$notif/admin/degrade" -ContentType "application/json" -Body (@{ delay_seconds = $d; failure_rate = $f } | ConvertTo-Json)
+  $r = Invoke-Admin "$notif/admin/degrade" @{ delay_seconds = $d; failure_rate = $f }
   Write-Host "notification degradation -> delay=$($r.delay_seconds)s failure_rate=$($r.failure_rate)" -ForegroundColor Yellow
 }
 
@@ -49,21 +61,41 @@ if ($Status) {
 if ($Limbo) {
   # A hold is 30 s; gateway 'limbo' approves after 3.5 s. Pay 28 s into the hold => the seat is
   # released by the expiry job while the money is being taken => REFUND_REQUIRED.
-  Set-GatewayMode "limbo"
-  $seat = "H{0:D3}" -f (Get-Random -Minimum 200 -Maximum 300)
-  $b = Invoke-RestMethod -Method Post -Uri $booking -ContentType "application/json" `
-        -Headers @{ "X-Correlation-Id" = "limbo-demo-$(Get-Random)" } `
-        -Body (@{ eventId = 3; seats = @($seat); customerEmail = "priya.limbo@example.com" } | ConvertTo-Json)
-  Write-Host "booking $($b.bookingId) seat $seat HELD until $($b.holdExpiresAt); waiting 28 s..." -ForegroundColor Cyan
-  Start-Sleep -Seconds 28
-  try {
-    $p = Invoke-RestMethod -Method Post -Uri "$booking/$($b.bookingId)/pay" -Headers @{ "Idempotency-Key" = "limbo-$(Get-Random)" }
-    Write-Host "pay -> $($p.status) (no limbo this time, try again)" -ForegroundColor Green
-  } catch {
-    Write-Host "pay -> $($_.ErrorDetails.Message)" -ForegroundColor Red
+  # book a seat that is really free; rush traffic may grab it first, so retry with another one
+  $b = $null; $seatNo = $null
+  for ($try = 1; $try -le 8 -and -not $b; $try++) {
+    $pick = $null
+    foreach ($ev in 3, 2, 1) {
+      $free = @(Invoke-RestMethod "http://localhost:8002/api/v1/events/$ev/seats" | Where-Object { $_.status -eq "AVAILABLE" })
+      if ($free.Count -gt 0) { $pick = @{ ev = $ev; seat = ($free | Get-Random).seatNo }; break }
+    }
+    if (-not $pick) { break }
+    try {
+      $b = Invoke-RestMethod -Method Post -Uri $booking -ContentType "application/json" `
+            -Headers @{ "X-Correlation-Id" = "limbo-demo-$(Get-Random)" } `
+            -Body (@{ eventId = $pick.ev; seats = @($pick.seat); customerEmail = "priya.limbo@example.com" } | ConvertTo-Json)
+      $seatNo = $pick.seat
+    } catch { Write-Host "seat $($pick.seat) was just taken, trying another..." -ForegroundColor DarkGray }
   }
-  Set-GatewayMode "ok"
-  Write-Host "Look for bookingId $($b.bookingId) in Grafana (dashboard variable 'bookingId')." -ForegroundColor Cyan
+  if (-not $b) {
+    Write-Host "No free seat could be booked. Reset the data: docker compose down -v; docker compose up -d" -ForegroundColor Red
+    return
+  }
+  Set-GatewayMode "limbo"
+  try {   # whatever happens, the gateway goes back to 'ok' at the end
+    Write-Host "booking $($b.bookingId) seat $seatNo HELD until $($b.holdExpiresAt); waiting 28 s..." -ForegroundColor Cyan
+    Start-Sleep -Seconds 28
+    try {
+      $p = Invoke-RestMethod -Method Post -Uri "$booking/$($b.bookingId)/pay" -Headers @{ "Idempotency-Key" = "limbo-$(Get-Random)" }
+      Write-Host "pay -> $($p.status) (no limbo this time, try again)" -ForegroundColor Green
+    } catch {
+      Write-Host "pay -> $($_.ErrorDetails.Message)" -ForegroundColor Red
+      Write-Host "LIMBO created: commuter charged, no ticket. Dashboard 'INR in limbo NOW' updates within ~20 s." -ForegroundColor Red
+    }
+  } finally {
+    Set-GatewayMode "ok"
+  }
+  if ($b) { Write-Host "Look for bookingId $($b.bookingId) in Grafana (dashboard variable 'bookingId')." -ForegroundColor Cyan }
 }
 
 if ($Traffic) {
